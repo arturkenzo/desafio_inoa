@@ -57,21 +57,33 @@ return 0;
 
 async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
 {
-    string simbolo = ticker.Contains('.') ? ticker : $"{ticker}.SA";
-    string url = $"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}?interval=1m&range=1d";
+    try
+    {
+        string simbolo = ticker.Contains('.') ? ticker : $"{ticker}.SA";
+        string urlYahoo = $"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}?interval=1m&range=1d";
+        string jsonYahoo = await httpClient.GetStringAsync(urlYahoo);
 
-    string json = await httpClient.GetStringAsync(url);
+        using var docYahoo = JsonDocument.Parse(jsonYahoo);
+        return docYahoo.RootElement
+            .GetProperty("chart")
+            .GetProperty("result")[0]
+            .GetProperty("meta")
+            .GetProperty("regularMarketPrice")
+            .GetDecimal();
+    }
+    catch(Exception ex)
+    {
+        Log.Warning(ex, "Falha ao consultar {Ticker} no Yahoo Fiance. Tentando plano B (Brapi)",ticker);
+        string simboloBrapi = ticker.EndsWith(".SA") ? ticker[..^3] : ticker;
+        string urlBrapi = $"https://brapi.dev/api/quote/{simboloBrapi}";
 
-    using var doc = JsonDocument.Parse(json);
-    var price = doc.RootElement
-        .GetProperty("chart")
-        .GetProperty("result")[0]
-        .GetProperty("meta")
-        .GetProperty("regularMarketPrice")
-        .GetDecimal();
+        string jsonBrapi = await httpClient.GetStringAsync(urlBrapi);
+        using var docBrapi = JsonDocument.Parse(jsonBrapi);
+
+        return docBrapi.RootElement
+            .GetProperty("results")[0]
+            .GetProperty("regularMarketPrice")
+            .GetDecimal();
+    }
     
-    return price;
 }
-
-Console.WriteLine($"Ativo: {ativo} | Venda > {precoVenda:F2} | Compra < {precoCompra:F2}");
-return 0;
