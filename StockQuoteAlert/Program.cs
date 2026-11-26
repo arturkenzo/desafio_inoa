@@ -1,11 +1,17 @@
 ﻿using System.Globalization;
 using Serilog;
 using System.Text.Json;
+using System.Net;
+using System.Net.Mail;
 
 Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .WriteTo.File("logs/app-.log", rollingInterval: RollingInterval.Day)
     .CreateLogger();
+
+string caminhoConfig = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+string jsonConfig = File.ReadAllText(caminhoConfig);
+Config config = JsonSerializer.Deserialize<Config>(jsonConfig)!;
 
 
 // 1. Verifica se foram passados exatamente 3 argumentos
@@ -49,8 +55,24 @@ using var http = new HttpClient();
 http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
 
 decimal precoAtual = await BuscarCotacaoAsync(http, ativo);
-Log.Information("Ativo: {Ativo} | Cotação atual: R$ {Preco:F2} | Venda > {Venda:F2} | Compra < {Compra:F2}",
-    ativo, precoAtual, precoVenda, precoCompra);
+Log.Information("Cotação atual de {Ativo}: R$ {Preco:F2}", ativo, precoAtual);
+
+if (precoAtual > precoVenda)
+{
+    string assunto = $"[Alerta VENDA] {ativo} atingiu R$ {precoAtual:F2}";
+    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (acima do alvo de venda R$ {precoVenda:F2}).\nRecomenda-se avaliar a VENDA.";
+    await EnviarEmailAsync(config, assunto, corpo);
+}
+else if (precoAtual < precoCompra)
+{
+    string assunto = $"[Alerta COMPRA] {ativo} caiu para R$ {precoAtual:F2}";
+    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (abaixo do alvo de compra R$ {precoCompra:F2}).\nRecomenda-se avaliar a COMPRA.";
+    await EnviarEmailAsync(config, assunto, corpo);
+}
+else
+{
+    Log.Information("Cotação dentro da faixa neutra ({Compra:F2} a {Venda:F2}). Nenhum e-mail enviado.", precoCompra, precoVenda);
+}
 
 await Log.CloseAndFlushAsync();
 return 0;
@@ -86,4 +108,33 @@ async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
             .GetDecimal();
     }
     
+} 
+
+async Task EnviarEmailAsync(Config cfg, string assunto, string corpo)
+{
+    using var mensagem = new MailMessage(cfg.EmailRemetente,cfg.EmailDestino,assunto,corpo);
+    using var smtp = new SmtpClient(cfg.SmtpHost, cfg.SmtpPort)
+    {
+        EnableSsl = cfg.SmtpEnableSsl
+    };
+
+    if (!string.IsNullOrWhiteSpace(cfg.SmtpUsuario))
+    {
+        smtp.Credentials = new NetworkCredential(cfg.SmtpUsuario, cfg.SmtpSenha);
+    }
+    Log.Information("Enviando e-mail para {Destino} | Assunto: {Assunto}", cfg.EmailDestino, assunto);
+    await smtp.SendMailAsync(mensagem);
+    Log.Information("E-mail enviado com sucesso para {Destino}", cfg.EmailDestino);
+}
+
+class Config
+{
+    public string EmailDestino { get; set; } = "";
+    public int IntervaloSegundos { get; set; } = 30;
+    public string SmtpHost { get; set; } = "";
+    public int SmtpPort { get; set; } = 587;
+    public bool SmtpEnableSsl { get; set; } = true;
+    public string SmtpUsuario { get; set; } = "";
+    public string SmtpSenha { get; set; } = "";
+    public string EmailRemetente { get; set; } = "";
 }
