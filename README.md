@@ -20,11 +20,13 @@ com `Ctrl+C`.
 
 ## Configuração
 
-O programa lê um arquivo `appsettings.json` do mesmo diretório do executável. Para rodar copie o appsettings.json.example e preencha com as informações indicadas.
+O programa lê um arquivo `appsettings.json` do mesmo diretório do executável. Para rodar, copie o `appsettings.json.example` e preencha com suas informações:
 
 ```bash
 cp StockQuoteAlert/appsettings.json.example StockQuoteAlert/appsettings.json
 ```
+
+Depois edite o arquivo:
 
 ```json
 {
@@ -33,8 +35,8 @@ cp StockQuoteAlert/appsettings.json.example StockQuoteAlert/appsettings.json
   "SmtpHost": "smtp.gmail.com",
   "SmtpPort": 587,
   "SmtpEnableSsl": true,
-  "SmtpUsuario": "remetente@exemplo.com",
-  "SmtpSenha": "sua-senha-de-app",
+  "SmtpUsuario": "seu-usuario-smtp",
+  "SmtpSenha": "sua-senha-smtp",
   "IntervaloSegundos": 30,
   "RepeatAlert": false
 }
@@ -86,6 +88,7 @@ arquivo é sempre criado no mesmo lugar, independente de onde o comando for cham
 ## Estrutura
 
 ```
+DesafioInoa.sln                    # Solução — permite build/test da raiz do repositório
 StockQuoteAlert/
 ├── Program.cs                   # Fluxo principal: parsing, loop de monitoramento, orquestração
 ├── appsettings.json.example     # Modelo de configuração (copiar para appsettings.json)
@@ -94,17 +97,15 @@ StockQuoteAlert/
 
 ## Decisões técnicas
 
-**Fonte da cotação.** Foi escolhida a **Yahoo Finance**, por possuir bons limites de uso e não requerir cadastro. De fallback foi utilizado **Brapi**, que também não necessita cadastro. 
+**Fonte da cotação.** Foi escolhida a **Yahoo Finance**, por possuir bons limites de uso e não requerer cadastro. De fallback foi utilizado **Brapi**, que também não necessita cadastro.
 
-
-
-**Resiliência do loop.**O programa não é derrubado por falhas da rede ou das APIs, logs registram a ocorrência e o loop continua.
+**Resiliência do loop.** O programa não é derrubado por falhas da rede ou das APIs — as falhas são registradas nos logs e o loop continua.
 
 **Cancelamento.** `Ctrl+C` cancela um `CancellationToken` que atravessa as requisições HTTP, então
 o programa encerra imediatamente mesmo no meio de uma chamada — sem esperar o timeout de 30s.
 O tratamento distingue o cancelamento do usuário de um timeout da própria requisição.
 
-**Controle de alertas repetidos.**Só envia alertas quando o valor ultrapassa algum dos limites, não repetindo se permanecer na mesma faixa. `RepeatAlert: true` permite repetir o alerta caso o usuário deseje.
+**Controle de alertas repetidos.** Só envia alertas quando o valor ultrapassa algum dos limites, não repetindo se permanecer na mesma faixa. `RepeatAlert: true` permite repetir o alerta caso o usuário deseje.
 
 **Validação antecipada.** Argumentos e config são validados antes de tentar rodar o programa.
 
