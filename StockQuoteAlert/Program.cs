@@ -246,6 +246,15 @@ bool ValidarConfig(Config cfg, out string erro)
         erro = "IntervaloSegundos deve ser maior que zero.";
         return false;
     }
+    
+    bool temUsuario = !string.IsNullOrWhiteSpace(cfg.SmtpUsuario);
+    bool temSenha   = !string.IsNullOrWhiteSpace(cfg.SmtpSenha);
+
+    if (temUsuario != temSenha)
+    {
+        erro = "SmtpUsuario e SmtpSenha devem ser preenchidos juntos (ou ambos vazios para servidor sem autenticação).";
+        return false;
+    }
 
     erro = "";
     return true;
