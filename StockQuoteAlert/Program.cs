@@ -130,7 +130,7 @@ async Task<int> ExecutarAsync(string[] args)
         ativo, precoVenda, precoCompra, config.IntervaloSegundos);
 
     // armazenamento do alerta anterior para evitar repetir alerta
-    string ultimoAlerta = "NEUTRO";
+    TipoAlerta ultimoAlerta = TipoAlerta.Neutro;
     int ciclo = 0;
 
     // Loop de verificação de preço e emissao de alerta
@@ -144,59 +144,33 @@ async Task<int> ExecutarAsync(string[] args)
             decimal precoAtual = await BuscarCotacaoAsync(http, ativo, cts.Token);
             Log.Information("Cotação atual de {Ativo}: R$ {Preco:F2}", ativo, precoAtual);
 
-            if (precoAtual > precoVenda)
-            {
-                if (ultimoAlerta != "VENDA" || config.RepeatAlert)
-                {
-                    Log.Information("Alerta VENDA disparado: R$ {Preco:F2} > alvo R$ {Alvo:F2}.", precoAtual, precoVenda);
-                    string assunto = $"[Alerta VENDA] {ativo} atingiu R$ {precoAtual:F2}";
-                    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (acima do alvo de venda R$ {precoVenda:F2}).";
+            TipoAlerta tipo = Classificar(precoAtual,precoVenda,precoCompra);
 
-                    try
-                    {
-                        await EnviarEmailAsync(config, assunto, corpo);
-                        ultimoAlerta = "VENDA";
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error(ex, "Falha ao enviar e-mail de VENDA para {Destino}.", config.EmailDestino);
-                    }
-                }
-                else
-                {
-                    Log.Information("Preço ainda acima do alvo de venda, mas alerta já foi enviado (RepeatAlert = false).");
-                }
+            if (tipo == TipoAlerta.Neutro)
+            {
+                if(ultimoAlerta != TipoAlerta.Neutro)
+                    Log.Information("Cotação voltou para a faixa neutra");
+                ultimoAlerta = TipoAlerta.Neutro;
             }
-            else if (precoAtual < precoCompra)
+            else if (ultimoAlerta != tipo || config.RepeatAlert)
             {
-                if (ultimoAlerta != "COMPRA" || config.RepeatAlert)
-                {
-                    Log.Information("Alerta COMPRA disparado: R$ {Preco:F2} < alvo R$ {Alvo:F2}.", precoAtual, precoCompra);
-                    string assunto = $"[Alerta COMPRA] {ativo} caiu para R$ {precoAtual:F2}";
-                    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (abaixo do alvo de compra R$ {precoCompra:F2}).\nRecomenda-se avaliar a COMPRA.";
+                decimal alvo = tipo == TipoAlerta.Venda ? precoVenda : precoCompra;
 
-                    try
-                    {
-                        await EnviarEmailAsync(config, assunto, corpo);
-                        ultimoAlerta = "COMPRA";
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error(ex, "Falha ao enviar e-mail de COMPRA para {Destino}.", config.EmailDestino);
-                    }
-                }
-                else
+                var (assunto, corpo) = MontarMensagem(tipo, ativo, precoAtual, precoVenda, precoCompra);
+                try
                 {
-                    Log.Information("Preço ainda abaixo do alvo de compra, mas alerta já foi enviado (RepeatAlert = false).");
+                    await EnviarEmailAsync(config, assunto, corpo);
+                    ultimoAlerta = tipo;
+                    Log.Information("Alerta {Tipo} disparado: R$ {Preco:F2} | alvo R$ {Alvo:F2}.", tipo, precoAtual, alvo);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Falha ao enviar e-mail de {Tipo} para {Destino}.", tipo, config.EmailDestino);
                 }
             }
             else
             {
-                if (ultimoAlerta != "NEUTRO")
-                {
-                    Log.Information("Cotação voltou para a faixa neutra ({Compra:F2} a {Venda:F2}). Alerta rearmado.", precoCompra, precoVenda);
-                }
-                ultimoAlerta = "NEUTRO";
+                Log.Debug("Alerta {Tipo} já disparado",tipo);
             }
         }
         catch (Exception ex)
@@ -222,6 +196,23 @@ async Task<int> ExecutarAsync(string[] args)
     Log.Information("Fim do programa.");
     return 0;
 }
+
+TipoAlerta Classificar(decimal preco, decimal limiteVenda, decimal limiteCompra) =>
+     preco > limiteVenda  ? TipoAlerta.Venda
+    :preco < limiteCompra ? TipoAlerta.Compra
+    :                       TipoAlerta.Neutro;
+
+(string assunto, string corpo) MontarMensagem(
+    TipoAlerta tipo, string ativo, decimal preco, decimal venda, decimal compra) => tipo switch
+{
+    TipoAlerta.Venda => (
+        $"[Alerta VENDA] {ativo} atingiu R$ {preco:F2}",
+        $"O ativo {ativo} está cotado a R$ {preco:F2} (acima do alvo de venda R$ {venda:F2})."),
+    TipoAlerta.Compra => (
+        $"[Alerta COMPRA] {ativo} caiu para R$ {preco:F2}",
+        $"O ativo {ativo} está cotado a R$ {preco:F2} (abaixo do alvo de compra R$ {compra:F2}).\nRecomenda-se avaliar a COMPRA."),
+    _ => ("", "")
+};
 
 bool ValidarConfig(Config cfg, out string erro)
 {
@@ -301,7 +292,7 @@ async Task<decimal> ConsultarYahooAsync(HttpClient httpClient, string simbolo, C
     var cronometro = Stopwatch.StartNew();
     string json = await httpClient.GetStringAsync(url, ct);
     cronometro.Stop();
-    Log.Debug("Yahoo respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
+    Log.Debug("Yahoo respondeu {Chars} chars em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
 
     using var doc = JsonDocument.Parse(json);
     return doc.RootElement
@@ -320,7 +311,7 @@ async Task<decimal> ConsultarBrapiAsync(HttpClient httpClient, string simbolo, C
     var cronometro = Stopwatch.StartNew();
     string json = await httpClient.GetStringAsync(url, ct);
     cronometro.Stop();
-    Log.Debug("Brapi respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
+    Log.Debug("Brapi respondeu {Chars} chars em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
 
     using var doc = JsonDocument.Parse(json);
     return doc.RootElement
@@ -349,6 +340,8 @@ async Task EnviarEmailAsync(Config cfg, string assunto, string corpo)
     cronometro.Stop();
     Log.Information("E-mail enviado para {Destino} em {Elapsed} ms.", cfg.EmailDestino, cronometro.ElapsedMilliseconds);
 }
+
+enum TipoAlerta {Neutro,Compra,Venda}
 
 class Config
 {
