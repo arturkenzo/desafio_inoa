@@ -1,0 +1,11 @@
+{
+  "EmailDestino": "destinatario@exemplo.com",
+  "IntervaloSegundos": 30,
+  "SmtpHost": "smtp.exemplo.com",
+  "SmtpPort": 587,
+  "SmtpEnableSsl": true,
+  "SmtpUsuario": "seu-usuario-smtp",
+  "SmtpSenha": "sua-senha-smtp",
+  "EmailRemetente": "remetente@exemplo.com",
+  "RepeatAlert": false
+}

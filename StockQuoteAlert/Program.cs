@@ -1,118 +1,329 @@
-﻿using System.Globalization;
-using Serilog;
-using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Mail;
+using System.Text.Json;
+using Serilog;
 
 Log.Logger = new LoggerConfiguration()
-    .WriteTo.Console()
-    .WriteTo.File("logs/app-.log", rollingInterval: RollingInterval.Day)
+    .MinimumLevel.Debug()
+    .Enrich.FromLogContext()
+    .WriteTo.Console(
+        outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
+    .WriteTo.File(
+        "logs/app-.log",
+        rollingInterval: RollingInterval.Day,
+        retainedFileCountLimit: 7,
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
     .CreateLogger();
 
-string caminhoConfig = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
-string jsonConfig = File.ReadAllText(caminhoConfig);
-Config config = JsonSerializer.Deserialize<Config>(jsonConfig)!;
-
-
-// 1. Verifica se foram passados exatamente 3 argumentos
-if (args.Length != 3)
+try
 {
-    Console.WriteLine("Número incorreto de parâmetros.");
+    return await ExecutarAsync(args);
+}
+catch (Exception ex)
+{
+    Log.Fatal(ex, "Erro fatal não tratado.");
     return 1;
 }
-
-// 2. Lê e normaliza o código do ativo
-string ativo = args[0].Trim().ToUpper();
-if (string.IsNullOrWhiteSpace(ativo))
+finally
 {
-    Console.WriteLine("Erro: o código do ativo não pode ser vazio.");
-    return 1;
+    Log.Information("Log finalizado.");
+    await Log.CloseAndFlushAsync();
 }
 
-// 3. Converte os preços aceitando ponto ou vírgula
-string vendaTexto = args[1].Replace(',', '.');
-if (!decimal.TryParse(vendaTexto, CultureInfo.InvariantCulture, out decimal precoVenda) || precoVenda <= 0)
+async Task<int> ExecutarAsync(string[] args)
 {
-    Console.WriteLine($"Erro: preço de venda inválido ({args[1]}).");
-    return 1;
+    Log.Information("Iniciando stock-quote-alert | Diretório: {Diretorio}", AppContext.BaseDirectory);
+
+    // 1. Verifica se foram passados exatamente 3 argumentos
+    if (args.Length != 3)
+    {
+        Log.Warning("Número incorreto de parâmetros ({Qtd}). Uso: stock-quote-alert PETR4 22.67 22.59", args.Length);
+        Console.WriteLine("Número incorreto de parâmetros. Uso: stock-quote-alert PETR4 22.67 22.59");
+        return 1;
+    }
+
+    // 2. Lê e normaliza o código do ativo
+    string ativo = args[0].Trim().ToUpperInvariant();
+    if (string.IsNullOrWhiteSpace(ativo))
+    {
+        Log.Warning("Código do ativo vazio.");
+        Console.WriteLine("Erro: o código do ativo não pode ser vazio.");
+        return 1;
+    }
+
+    // 3. Converte os preços aceitando ponto ou vírgula
+    string vendaTexto = args[1].Replace(',', '.');
+    if (!decimal.TryParse(vendaTexto, CultureInfo.InvariantCulture, out decimal precoVenda) || precoVenda <= 0)
+    {
+        Log.Warning("Preço de venda inválido: {Valor}", args[1]);
+        Console.WriteLine($"Erro: preço de venda inválido ({args[1]}).");
+        return 1;
+    }
+
+    string compraTexto = args[2].Replace(',', '.');
+    if (!decimal.TryParse(compraTexto, CultureInfo.InvariantCulture, out decimal precoCompra) || precoCompra <= 0)
+    {
+        Log.Warning("Preço de compra inválido: {Valor}", args[2]);
+        Console.WriteLine($"Erro: preço de compra inválido ({args[2]}).");
+        return 1;
+    }
+
+    // 4. Garante que a compra é menor que a venda
+    if (precoCompra >= precoVenda)
+    {
+        Log.Warning("Preço de compra ({Compra}) deve ser menor que o de venda ({Venda}).", precoCompra, precoVenda);
+        Console.WriteLine($"Erro: o preço de compra ({precoCompra:F2}) deve ser menor que o de venda ({precoVenda:F2}).");
+        return 1;
+    }
+
+    // 5. Carrega e valida a configuração
+    Config config;
+    try
+    {
+        string caminhoConfig = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+        Log.Debug("Carregando configuração de {Caminho}", caminhoConfig);
+
+        if (!File.Exists(caminhoConfig))
+        {
+            Log.Error("Arquivo de configuração não encontrado: {Caminho}", caminhoConfig);
+            Console.WriteLine($"Erro: arquivo de configuração não encontrado ({caminhoConfig}).");
+            return 1;
+        }
+
+        string jsonConfig = await File.ReadAllTextAsync(caminhoConfig);
+        config = JsonSerializer.Deserialize<Config>(jsonConfig)
+            ?? throw new JsonException("Configuração vazia ou inválida.");
+
+        if (!ValidarConfig(config, out string erroConfig))
+        {
+            Log.Error("Configuração inválida: {Erro}", erroConfig);
+            Console.WriteLine($"Erro: configuração inválida — {erroConfig}");
+            return 1;
+        }
+    }
+    catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+    {
+        Log.Error(ex, "Falha ao carregar a configuração.");
+        Console.WriteLine($"Erro: falha ao carregar a configuração — {ex.Message}");
+        return 1;
+    }
+
+    Log.Information("Configuração carregada | Destinatário: {Destino} | SMTP: {Host}:{Port} | RepeatAlert: {Repeat} | Intervalo: {Intervalo}s",
+        config.EmailDestino, config.SmtpHost, config.SmtpPort, config.RepeatAlert, config.IntervaloSegundos);
+
+    // CancellationTokenSource para finalizar o programa e escrever no log
+    using var cts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        Log.Information("Ctrl+C recebido. Encerrando monitoramento...");
+        cts.Cancel();
+    };
+
+    // configuração cliente http
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
+
+    Log.Information("Monitorando {Ativo} | Venda > R${Venda:F2} | Compra < R${Compra:F2} | Intervalo {Intervalo}s",
+        ativo, precoVenda, precoCompra, config.IntervaloSegundos);
+
+    // armazenamento do alerta anterior para evitar repetir alerta
+    string ultimoAlerta = "NEUTRO";
+    int ciclo = 0;
+
+    // Loop de verificação de preço e emissao de alerta
+    while (!cts.Token.IsCancellationRequested)
+    {
+        ciclo++;
+        Log.Information("Ciclo #{Ciclo} iniciado.", ciclo);
+
+        try
+        {
+            decimal precoAtual = await BuscarCotacaoAsync(http, ativo);
+            Log.Information("Cotação atual de {Ativo}: R$ {Preco:F2}", ativo, precoAtual);
+
+            if (precoAtual > precoVenda)
+            {
+                if (ultimoAlerta != "VENDA" || config.RepeatAlert)
+                {
+                    Log.Information("Alerta VENDA disparado: R$ {Preco:F2} > alvo R$ {Alvo:F2}.", precoAtual, precoVenda);
+                    string assunto = $"[Alerta VENDA] {ativo} atingiu R$ {precoAtual:F2}";
+                    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (acima do alvo de venda R$ {precoVenda:F2}).";
+
+                    try
+                    {
+                        await EnviarEmailAsync(config, assunto, corpo);
+                        ultimoAlerta = "VENDA";
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Falha ao enviar e-mail de VENDA para {Destino}.", config.EmailDestino);
+                    }
+                }
+                else
+                {
+                    Log.Information("Preço ainda acima do alvo de venda, mas alerta já foi enviado (RepeatAlert = false).");
+                }
+            }
+            else if (precoAtual < precoCompra)
+            {
+                if (ultimoAlerta != "COMPRA" || config.RepeatAlert)
+                {
+                    Log.Information("Alerta COMPRA disparado: R$ {Preco:F2} < alvo R$ {Alvo:F2}.", precoAtual, precoCompra);
+                    string assunto = $"[Alerta COMPRA] {ativo} caiu para R$ {precoAtual:F2}";
+                    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (abaixo do alvo de compra R$ {precoCompra:F2}).\nRecomenda-se avaliar a COMPRA.";
+
+                    try
+                    {
+                        await EnviarEmailAsync(config, assunto, corpo);
+                        ultimoAlerta = "COMPRA";
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Falha ao enviar e-mail de COMPRA para {Destino}.", config.EmailDestino);
+                    }
+                }
+                else
+                {
+                    Log.Information("Preço ainda abaixo do alvo de compra, mas alerta já foi enviado (RepeatAlert = false).");
+                }
+            }
+            else
+            {
+                if (ultimoAlerta != "NEUTRO")
+                {
+                    Log.Information("Cotação voltou para a faixa neutra ({Compra:F2} a {Venda:F2}). Alerta rearmado.", precoCompra, precoVenda);
+                }
+                ultimoAlerta = "NEUTRO";
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Falha ao verificar a cotação de {Ativo}. Nova tentativa no próximo ciclo.", ativo);
+        }
+
+        if (!cts.Token.IsCancellationRequested)
+        {
+            Log.Information("Próxima verificação em {Intervalo}s.", config.IntervaloSegundos);
+        }
+
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(config.IntervaloSegundos), cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            break;
+        }
+    }
+
+    Log.Information("Fim do programa.");
+    return 0;
 }
 
-string compraTexto = args[2].Replace(',', '.');
-if (!decimal.TryParse(compraTexto, CultureInfo.InvariantCulture, out decimal precoCompra) || precoCompra <= 0)
+bool ValidarConfig(Config cfg, out string erro)
 {
-    Console.WriteLine($"Erro: preço de compra inválido ({args[2]}).");
-    return 1;
-}
+    if (string.IsNullOrWhiteSpace(cfg.EmailDestino))
+    {
+        erro = "EmailDestino não configurado.";
+        return false;
+    }
+    if (string.IsNullOrWhiteSpace(cfg.SmtpHost))
+    {
+        erro = "SmtpHost não configurado.";
+        return false;
+    }
+    if (string.IsNullOrWhiteSpace(cfg.EmailRemetente))
+    {
+        erro = "EmailRemetente não configurado.";
+        return false;
+    }
+    if (cfg.SmtpPort <= 0)
+    {
+        erro = "SmtpPort inválido.";
+        return false;
+    }
+    if (cfg.IntervaloSegundos <= 0)
+    {
+        erro = "IntervaloSegundos deve ser maior que zero.";
+        return false;
+    }
 
-// 4. Garante que a compra é menor que a venda
-if (precoCompra >= precoVenda)
-{
-    Console.WriteLine($"Erro: o preço de compra ({precoCompra:F2}) deve ser menor que o de venda ({precoVenda:F2}).");
-    return 1;
+    erro = "";
+    return true;
 }
-
-using var http = new HttpClient();
-http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0");
-
-decimal precoAtual = await BuscarCotacaoAsync(http, ativo);
-Log.Information("Cotação atual de {Ativo}: R$ {Preco:F2}", ativo, precoAtual);
-
-if (precoAtual > precoVenda)
-{
-    string assunto = $"[Alerta VENDA] {ativo} atingiu R$ {precoAtual:F2}";
-    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (acima do alvo de venda R$ {precoVenda:F2}).\nRecomenda-se avaliar a VENDA.";
-    await EnviarEmailAsync(config, assunto, corpo);
-}
-else if (precoAtual < precoCompra)
-{
-    string assunto = $"[Alerta COMPRA] {ativo} caiu para R$ {precoAtual:F2}";
-    string corpo = $"O ativo {ativo} está cotado a R$ {precoAtual:F2} (abaixo do alvo de compra R$ {precoCompra:F2}).\nRecomenda-se avaliar a COMPRA.";
-    await EnviarEmailAsync(config, assunto, corpo);
-}
-else
-{
-    Log.Information("Cotação dentro da faixa neutra ({Compra:F2} a {Venda:F2}). Nenhum e-mail enviado.", precoCompra, precoVenda);
-}
-
-await Log.CloseAndFlushAsync();
-return 0;
 
 async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
 {
+    string simbolo = ticker.Contains('.') ? ticker : $"{ticker}.SA";
+
     try
     {
-        string simbolo = ticker.Contains('.') ? ticker : $"{ticker}.SA";
-        string urlYahoo = $"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}?interval=1m&range=1d";
-        string jsonYahoo = await httpClient.GetStringAsync(urlYahoo);
-
-        using var docYahoo = JsonDocument.Parse(jsonYahoo);
-        return docYahoo.RootElement
-            .GetProperty("chart")
-            .GetProperty("result")[0]
-            .GetProperty("meta")
-            .GetProperty("regularMarketPrice")
-            .GetDecimal();
+        decimal preco = await ConsultarYahooAsync(httpClient, simbolo);
+        Log.Information("Cotação de {Ticker} obtida via Yahoo Finance.", ticker);
+        return preco;
     }
-    catch(Exception ex)
+    catch (Exception ex)
     {
-        Log.Warning(ex, "Falha ao consultar {Ticker} no Yahoo Fiance. Tentando plano B (Brapi)",ticker);
-        string simboloBrapi = ticker.EndsWith(".SA") ? ticker[..^3] : ticker;
-        string urlBrapi = $"https://brapi.dev/api/quote/{simboloBrapi}";
-
-        string jsonBrapi = await httpClient.GetStringAsync(urlBrapi);
-        using var docBrapi = JsonDocument.Parse(jsonBrapi);
-
-        return docBrapi.RootElement
-            .GetProperty("results")[0]
-            .GetProperty("regularMarketPrice")
-            .GetDecimal();
+        Log.Warning(ex, "Falha ao consultar {Ticker} no Yahoo Finance. Tentando plano B (Brapi).", ticker);
     }
-    
-} 
+
+    string simboloBrapi = ticker.EndsWith(".SA") ? ticker[..^3] : ticker;
+
+    try
+    {
+        decimal preco = await ConsultarBrapiAsync(httpClient, simboloBrapi);
+        Log.Information("Cotação de {Ticker} obtida via Brapi (plano B).", ticker);
+        return preco;
+    }
+    catch (Exception ex)
+    {
+        Log.Error(ex, "Falha ao consultar {Ticker} tanto no Yahoo Finance quanto na Brapi.", ticker);
+        throw;
+    }
+}
+
+async Task<decimal> ConsultarYahooAsync(HttpClient httpClient, string simbolo)
+{
+    string url = $"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}?interval=1m&range=1d";
+    Log.Debug("GET {Url}", url);
+
+    var cronometro = Stopwatch.StartNew();
+    string json = await httpClient.GetStringAsync(url);
+    cronometro.Stop();
+    Log.Debug("Yahoo respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
+
+    using var doc = JsonDocument.Parse(json);
+    return doc.RootElement
+        .GetProperty("chart")
+        .GetProperty("result")[0]
+        .GetProperty("meta")
+        .GetProperty("regularMarketPrice")
+        .GetDecimal();
+}
+
+async Task<decimal> ConsultarBrapiAsync(HttpClient httpClient, string simbolo)
+{
+    string url = $"https://brapi.dev/api/quote/{simbolo}";
+    Log.Debug("GET {Url}", url);
+
+    var cronometro = Stopwatch.StartNew();
+    string json = await httpClient.GetStringAsync(url);
+    cronometro.Stop();
+    Log.Debug("Brapi respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
+
+    using var doc = JsonDocument.Parse(json);
+    return doc.RootElement
+        .GetProperty("results")[0]
+        .GetProperty("regularMarketPrice")
+        .GetDecimal();
+}
 
 async Task EnviarEmailAsync(Config cfg, string assunto, string corpo)
 {
-    using var mensagem = new MailMessage(cfg.EmailRemetente,cfg.EmailDestino,assunto,corpo);
+    using var mensagem = new MailMessage(cfg.EmailRemetente, cfg.EmailDestino, assunto, corpo);
     using var smtp = new SmtpClient(cfg.SmtpHost, cfg.SmtpPort)
     {
         EnableSsl = cfg.SmtpEnableSsl
@@ -122,9 +333,13 @@ async Task EnviarEmailAsync(Config cfg, string assunto, string corpo)
     {
         smtp.Credentials = new NetworkCredential(cfg.SmtpUsuario, cfg.SmtpSenha);
     }
+
     Log.Information("Enviando e-mail para {Destino} | Assunto: {Assunto}", cfg.EmailDestino, assunto);
+
+    var cronometro = Stopwatch.StartNew();
     await smtp.SendMailAsync(mensagem);
-    Log.Information("E-mail enviado com sucesso para {Destino}", cfg.EmailDestino);
+    cronometro.Stop();
+    Log.Information("E-mail enviado para {Destino} em {Elapsed} ms.", cfg.EmailDestino, cronometro.ElapsedMilliseconds);
 }
 
 class Config
@@ -137,4 +352,5 @@ class Config
     public string SmtpUsuario { get; set; } = "";
     public string SmtpSenha { get; set; } = "";
     public string EmailRemetente { get; set; } = "";
+    public bool RepeatAlert { get; set; } = false;
 }
