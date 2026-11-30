@@ -31,13 +31,13 @@ Depois edite o arquivo:
 ```json
 {
   "EmailDestino": "destinatario@exemplo.com",
-  "EmailRemetente": "remetente@exemplo.com",
-  "SmtpHost": "smtp.gmail.com",
+  "IntervaloSegundos": 30,
+  "SmtpHost": "smtp.exemplo.com",
   "SmtpPort": 587,
   "SmtpEnableSsl": true,
   "SmtpUsuario": "seu-usuario-smtp",
   "SmtpSenha": "sua-senha-smtp",
-  "IntervaloSegundos": 30,
+  "EmailRemetente": "remetente@exemplo.com",
   "RepeatAlert": false
 }
 ```
