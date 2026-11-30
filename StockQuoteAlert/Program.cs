@@ -173,6 +173,11 @@ async Task<int> ExecutarAsync(string[] args)
                 Log.Debug("Alerta {Tipo} já disparado",tipo);
             }
         }
+        catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
+        {
+            Log.Information("Monitoramento interrompido pelo usuário.");
+            break;
+        }
         catch (Exception ex)
         {
             Log.Warning(ex, "Falha ao verificar a cotação de {Ativo}. Nova tentativa no próximo ciclo.", ativo);
