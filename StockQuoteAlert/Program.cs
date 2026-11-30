@@ -141,7 +141,7 @@ async Task<int> ExecutarAsync(string[] args)
 
         try
         {
-            decimal precoAtual = await BuscarCotacaoAsync(http, ativo);
+            decimal precoAtual = await BuscarCotacaoAsync(http, ativo, cts.Token);
             Log.Information("Cotação atual de {Ativo}: R$ {Preco:F2}", ativo, precoAtual);
 
             if (precoAtual > precoVenda)
@@ -255,15 +255,19 @@ bool ValidarConfig(Config cfg, out string erro)
     return true;
 }
 
-async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
+async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker, CancellationToken ct)
 {
     string simbolo = ticker.Contains('.') ? ticker : $"{ticker}.SA";
 
     try
     {
-        decimal preco = await ConsultarYahooAsync(httpClient, simbolo);
+        decimal preco = await ConsultarYahooAsync(httpClient, simbolo, ct);
         Log.Information("Cotação de {Ticker} obtida via Yahoo Finance.", ticker);
         return preco;
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
+        throw;
     }
     catch (Exception ex)
     {
@@ -274,9 +278,13 @@ async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
 
     try
     {
-        decimal preco = await ConsultarBrapiAsync(httpClient, simboloBrapi);
+        decimal preco = await ConsultarBrapiAsync(httpClient, simboloBrapi, ct);
         Log.Information("Cotação de {Ticker} obtida via Brapi (plano B).", ticker);
         return preco;
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+    {
+        throw;
     }
     catch (Exception ex)
     {
@@ -285,13 +293,13 @@ async Task<decimal> BuscarCotacaoAsync(HttpClient httpClient, string ticker)
     }
 }
 
-async Task<decimal> ConsultarYahooAsync(HttpClient httpClient, string simbolo)
+async Task<decimal> ConsultarYahooAsync(HttpClient httpClient, string simbolo, CancellationToken ct)
 {
     string url = $"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}?interval=1m&range=1d";
     Log.Debug("GET {Url}", url);
 
     var cronometro = Stopwatch.StartNew();
-    string json = await httpClient.GetStringAsync(url);
+    string json = await httpClient.GetStringAsync(url, ct);
     cronometro.Stop();
     Log.Debug("Yahoo respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
 
@@ -304,13 +312,13 @@ async Task<decimal> ConsultarYahooAsync(HttpClient httpClient, string simbolo)
         .GetDecimal();
 }
 
-async Task<decimal> ConsultarBrapiAsync(HttpClient httpClient, string simbolo)
+async Task<decimal> ConsultarBrapiAsync(HttpClient httpClient, string simbolo, CancellationToken ct)
 {
     string url = $"https://brapi.dev/api/quote/{simbolo}";
     Log.Debug("GET {Url}", url);
 
     var cronometro = Stopwatch.StartNew();
-    string json = await httpClient.GetStringAsync(url);
+    string json = await httpClient.GetStringAsync(url, ct);
     cronometro.Stop();
     Log.Debug("Brapi respondeu {Bytes} bytes em {Elapsed} ms.", json.Length, cronometro.ElapsedMilliseconds);
 
